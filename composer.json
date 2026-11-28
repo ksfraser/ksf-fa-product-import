@@ -1,0 +1,20 @@
+{
+    "name": "ksfraser/ksf-fa-product-import",
+    "description": "FrontAccounting module: import supplier/competitor product catalogs, match to stock_items, assign price books",
+    "type": "fa-module",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "KS Fraser"
+        }
+    ],
+    "require": {
+        "php": ">=7.3",
+        "ksfraser/ksf-product-catalog": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "Ksfraser\\FA_ProductImport\\": "src/Ksfraser/FA_ProductImport/"
+        }
+    }
+}
