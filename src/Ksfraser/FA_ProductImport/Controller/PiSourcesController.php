@@ -9,8 +9,8 @@ class PiSourcesController
     {
         global $path_to_root;
 
-        $prefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
-        $db = new \Ksfraser\ModulesDAO\Db\FrontAccountingDbAdapter($prefix);
+        $sourceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportSourceDao();
+        $stagingDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportStagingDao();
 
         $msg = '';
 
@@ -18,8 +18,8 @@ class PiSourcesController
         if (isset($_POST['pi_delete_source'])) {
             check_token();
             $id = (int)($_POST['source_id'] ?? 0);
-            $db->query("DELETE FROM {$prefix}ksf_product_import_sources WHERE id = :id", [':id' => $id]);
-            $db->query("DELETE FROM {$prefix}ksf_product_import_staging WHERE source_id = :sid", [':sid' => $id]);
+            $sourceDao->delete($id);
+            $stagingDao->deleteBySourceId($id);
             pi_log('info', 'Source deleted', ['source_id' => $id]);
             display_notification(_('Source deleted.'));
         }
@@ -28,46 +28,26 @@ class PiSourcesController
         if (isset($_POST['pi_save_source'])) {
             check_token();
             $id = (int)($_POST['source_id'] ?? 0);
-            $sourceType = $_POST['source_type'] ?? '';
-            $label = $_POST['label'] ?? '';
-            $role = $_POST['role'] ?? 'competitor';
-            $storeUrl = $_POST['store_url'] ?? '';
-            $apiKey = $_POST['api_key'] ?? '';
-            $apiSecret = $_POST['api_secret'] ?? '';
-            $useBearer = isset($_POST['use_bearer']) ? 1 : 0;
-            $username = $_POST['username'] ?? '';
-            $password = $_POST['password'] ?? '';
-            $active = isset($_POST['active']) ? 1 : 0;
+            $data = [
+                'source_type' => $_POST['source_type'] ?? '',
+                'label' => $_POST['label'] ?? '',
+                'role' => $_POST['role'] ?? 'competitor',
+                'store_url' => $_POST['store_url'] ?? '',
+                'api_key' => $_POST['api_key'] ?? '',
+                'api_secret' => $_POST['api_secret'] ?? '',
+                'use_bearer' => isset($_POST['use_bearer']) ? 1 : 0,
+                'username' => $_POST['username'] ?? '',
+                'active' => isset($_POST['active']) ? 1 : 0,
+            ];
 
-            if ($label === '' || $storeUrl === '') {
+            if ($data['label'] === '' || $data['store_url'] === '') {
                 display_error(_('Label and store URL are required.'));
             } else {
                 if ($id > 0) {
-                    $db->query(
-                        "UPDATE {$prefix}ksf_product_import_sources
-                         SET source_type = :st, label = :lb, role = :rl, store_url = :su,
-                             api_key = :ak, api_secret = :as, use_bearer = :ub,
-                             username = :un, active = :ac, updated_ts = NOW()
-                         WHERE id = :id",
-                        [
-                            'st' => $sourceType, 'lb' => $label, 'rl' => $role, 'su' => $storeUrl,
-                            'ak' => $apiKey, 'as' => $apiSecret, 'ub' => $useBearer,
-                            'un' => $username, 'ac' => $active, 'id' => $id,
-                        ]
-                    );
+                    $sourceDao->update($id, $data);
                     pi_log('info', 'Source updated', ['source_id' => $id]);
                 } else {
-                    $db->query(
-                        "INSERT INTO {$prefix}ksf_product_import_sources
-                         (source_type, label, role, store_url, api_key, api_secret, use_bearer, username, active, created_ts, updated_ts)
-                         VALUES (:st, :lb, :rl, :su, :ak, :as, :ub, :un, :ac, NOW(), NOW())",
-                        [
-                            'st' => $sourceType, 'lb' => $label, 'rl' => $role, 'su' => $storeUrl,
-                            'ak' => $apiKey, 'as' => $apiSecret, 'ub' => $useBearer,
-                            'un' => $username, 'ac' => $active,
-                        ]
-                    );
-                    $id = (int)db_insert_id();
+                    $id = $sourceDao->create($data);
                     pi_log('info', 'Source created', ['source_id' => $id]);
                 }
                 display_notification(_('Source saved.'));
@@ -78,11 +58,10 @@ class PiSourcesController
         $editSource = null;
         if (isset($_GET['edit_source'])) {
             $editId = (int)$_GET['edit_source'];
-            $rows = $db->query("SELECT * FROM {$prefix}ksf_product_import_sources WHERE id = :id LIMIT 1", [':id' => $editId]);
-            $editSource = $rows[0] ?? null;
+            $editSource = $sourceDao->getById($editId);
         }
 
-        $sources = $db->query("SELECT * FROM {$prefix}ksf_product_import_sources ORDER BY role, label");
+        $sources = $sourceDao->getAll();
 
         page(_('Import Sources'), false, false, '', '');
 

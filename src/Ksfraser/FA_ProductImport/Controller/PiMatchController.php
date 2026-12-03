@@ -9,8 +9,10 @@ class PiMatchController
     {
         global $path_to_root;
 
-        $prefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
-        $db = new \Ksfraser\ModulesDAO\Db\FrontAccountingDbAdapter($prefix);
+        $stagingDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportStagingDao();
+        $matchDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportMatchDao();
+        $sourceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportSourceDao();
+        $referenceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportReferenceDao();
 
         $msg = '';
 
@@ -23,36 +25,18 @@ class PiMatchController
             $matchedBy = $_SESSION['user'] ?? 'system';
 
             // Get staging row
-            $rows = $db->query(
-                "SELECT * FROM {$prefix}ksf_product_import_staging WHERE id = :id LIMIT 1",
-                [':id' => $stagingId]
-            );
-            if (empty($rows)) {
+            $staging = $stagingDao->getById($stagingId);
+            if ($staging === null) {
                 display_error(_('Staged product not found.'));
             } else {
-                $staging = $rows[0];
-
                 // Upsert match
-                $existing = $db->query(
-                    "SELECT id FROM {$prefix}ksf_product_import_matches WHERE staging_id = :sid AND stock_id = :sid2 LIMIT 1",
-                    [':sid' => $stagingId, ':sid2' => $stockId]
-                );
-                if (empty($existing)) {
-                    $db->query(
-                        "INSERT INTO {$prefix}ksf_product_import_matches
-                         (staging_id, stock_id, match_type, matched_by, matched_at)
-                         VALUES (:sid, :sid2, :mt, :mb, NOW())",
-                        [':sid' => $stagingId, ':sid2' => $stockId, ':mt' => $matchType, ':mb' => $matchedBy]
-                    );
+                $existing = $matchDao->findByStagingAndStock($stagingId, $stockId);
+                if ($existing === null) {
+                    $matchDao->create($stagingId, $stockId, $matchType, $matchedBy);
                 }
 
                 // Update staging row
-                $db->query(
-                    "UPDATE {$prefix}ksf_product_import_staging
-                     SET status = 'matched', matched_stock_id = :ms, matched_manually = 1, updated_ts = NOW()
-                     WHERE id = :id",
-                    [':ms' => $stockId, ':id' => $stagingId]
-                );
+                $stagingDao->updateStatus($stagingId, 'matched', $stockId, 1);
 
                 pi_log('info', 'Match confirmed', [
                     'staging_id' => $stagingId,
@@ -67,12 +51,7 @@ class PiMatchController
         if (isset($_POST['pi_reject'])) {
             check_token();
             $stagingId = (int)($_POST['staging_id'] ?? 0);
-            $db->query(
-                "UPDATE {$prefix}ksf_product_import_staging
-                 SET status = 'rejected', updated_ts = NOW()
-                 WHERE id = :id",
-                [':id' => $stagingId]
-            );
+            $stagingDao->updateStatus($stagingId, 'rejected');
             pi_log('info', 'Staged product rejected', ['staging_id' => $stagingId]);
             display_notification(_('Rejected.'));
         }
@@ -83,45 +62,18 @@ class PiMatchController
             $sourceId = (int)($_POST['source_id'] ?? 0);
             $threshold = (float)($_POST['threshold'] ?? 70.0);
 
-            $where = "s.status = 'staged'";
-            $params = [];
-            if ($sourceId > 0) {
-                $where .= " AND s.source_id = :sid";
-                $params['sid'] = $sourceId;
-            }
-
-            $staged = $db->query(
-                "SELECT s.*, src.label AS source_label
-                 FROM {$prefix}ksf_product_import_staging s
-                 JOIN {$prefix}ksf_product_import_sources src ON src.id = s.source_id
-                 WHERE $where
-                 ORDER BY s.created_ts DESC",
-                $params
-            );
+            $staged = $stagingDao->getByStatus('staged', $sourceId);
 
             $autoMatched = 0;
             foreach ($staged as $s) {
-                $stockId = $this->findBestMatch($db, $s, $threshold);
+                $stockId = $this->findBestMatch($referenceDao, $s, $threshold);
                 if ($stockId !== null) {
                     // Check if match already exists
-                    $existing = $db->query(
-                        "SELECT id FROM {$prefix}ksf_product_import_matches WHERE staging_id = :sid AND stock_id = :sid2 LIMIT 1",
-                        [':sid' => (int)$s['id'], ':sid2' => $stockId]
-                    );
-                    if (empty($existing)) {
-                        $db->query(
-                            "INSERT INTO {$prefix}ksf_product_import_matches
-                             (staging_id, stock_id, match_type, matched_by, matched_at)
-                             VALUES (:sid, :sid2, 'similar', 'system', NOW())",
-                            [':sid' => (int)$s['id'], ':sid2' => $stockId]
-                        );
+                    $existing = $matchDao->findByStagingAndStock((int)$s['id'], $stockId);
+                    if ($existing === null) {
+                        $matchDao->create((int)$s['id'], $stockId, 'similar', 'system');
                     }
-                    $db->query(
-                        "UPDATE {$prefix}ksf_product_import_staging
-                         SET status = 'matched', matched_stock_id = :ms, matched_manually = 0, updated_ts = NOW()
-                         WHERE id = :id",
-                        [':ms' => $stockId, ':id' => (int)$s['id']]
-                    );
+                    $stagingDao->updateStatus((int)$s['id'], 'matched', $stockId, 0);
                     $autoMatched++;
                 }
             }
@@ -133,30 +85,13 @@ class PiMatchController
         $sourceFilter = (int)($_GET['source_id'] ?? 0);
         $statusFilter = $_GET['status'] ?? 'staged';
 
-        $where = "s.status = :st";
-        $params = [':st' => $statusFilter];
-        if ($sourceFilter > 0) {
-            $where .= " AND s.source_id = :sid";
-            $params['sid'] = $sourceFilter;
-        }
-
-        $staged = $db->query(
-            "SELECT s.*, src.label AS source_label, src.role AS source_role
-             FROM {$prefix}ksf_product_import_staging s
-             JOIN {$prefix}ksf_product_import_sources src ON src.id = s.source_id
-             WHERE $where
-             ORDER BY s.created_ts DESC
-             LIMIT 100",
-            $params
-        );
+        $staged = $stagingDao->getByStatus($statusFilter, $sourceFilter > 0 ? $sourceFilter : 0);
 
         // Sources for filter
-        $sources = $db->query("SELECT id, label, role FROM {$prefix}ksf_product_import_sources ORDER BY label");
+        $sources = $sourceDao->getAll();
 
         // All stock_items for matching dropdown
-        $stockItems = $db->query(
-            "SELECT stock_id, description FROM {$prefix}stock_items ORDER BY stock_id LIMIT 500"
-        );
+        $stockItems = $referenceDao->getStockItems();
 
         page(_('Match Products'), false, false, '', '');
 
@@ -199,7 +134,15 @@ class PiMatchController
             $k = 0;
             foreach ($staged as $s) {
                 alt_table_row_color($k);
-                label_cell(htmlspecialchars((string)$s['source_label']));
+                // Find source label
+                $sourceLabel = '';
+                foreach ($sources as $src) {
+                    if ((int)$src['id'] === (int)($s['source_id'] ?? 0)) {
+                        $sourceLabel = $src['label'];
+                        break;
+                    }
+                }
+                label_cell(htmlspecialchars($sourceLabel));
                 label_cell(htmlspecialchars((string)$s['source_product_id']));
                 label_cell(htmlspecialchars((string)($s['sku'] ?? '')));
                 label_cell(htmlspecialchars((string)$s['name']));
@@ -251,19 +194,16 @@ class PiMatchController
      *
      * @return string|null Best matching stock_id or null
      */
-    private function findBestMatch($db, array $staged, float $threshold): ?string
+    private function findBestMatch($referenceDao, array $staged, float $threshold): ?string
     {
-        $prefix = $db->getTablePrefix();
-
         // 1) Exact SKU match
         $sku = $staged['sku'] ?? null;
         if ($sku !== null && $sku !== '') {
-            $rows = $db->query(
-                "SELECT stock_id FROM {$prefix}stock_items WHERE stock_id = :sku LIMIT 1",
-                [':sku' => $sku]
-            );
-            if (!empty($rows)) {
-                return (string)$rows[0]['stock_id'];
+            $stockItems = $referenceDao->getStockItems();
+            foreach ($stockItems as $si) {
+                if ((string)$si['stock_id'] === $sku) {
+                    return $sku;
+                }
             }
         }
 
@@ -273,7 +213,7 @@ class PiMatchController
             return null;
         }
 
-        $allStock = $db->query("SELECT stock_id, description FROM {$prefix}stock_items", []);
+        $allStock = $referenceDao->getStockItems();
         $best = null;
         $bestScore = 0.0;
 

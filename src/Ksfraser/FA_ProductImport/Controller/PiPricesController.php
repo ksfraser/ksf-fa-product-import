@@ -9,8 +9,9 @@ class PiPricesController
     {
         global $path_to_root;
 
-        $prefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
-        $db = new \Ksfraser\ModulesDAO\Db\FrontAccountingDbAdapter($prefix);
+        $priceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportPriceAssignmentDao();
+        $matchDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportMatchDao();
+        $referenceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportReferenceDao();
 
         $msg = '';
 
@@ -29,32 +30,26 @@ class PiPricesController
             if ($matchId <= 0 || $salesTypeId <= 0) {
                 display_error(_('Match and price book are required.'));
             } else {
-                $existing = $db->query(
-                    "SELECT id FROM {$prefix}ksf_product_import_price_assignments
-                     WHERE match_id = :mid AND sales_type_id = :stid AND curr_abrev = :cc LIMIT 1",
-                    [':mid' => $matchId, ':stid' => $salesTypeId, ':cc' => $currency]
-                );
-                if (empty($existing)) {
-                    $db->query(
-                        "INSERT INTO {$prefix}ksf_product_import_price_assignments
-                         (match_id, sales_type_id, curr_abrev, price_source, price, markup_pct, strategy, active, created_ts, updated_ts)
-                         VALUES (:mid, :stid, :cc, :ps, :pr, :mp, :st, :ac, NOW(), NOW())",
-                        [
-                            ':mid' => $matchId, ':stid' => $salesTypeId, ':cc' => $currency,
-                            ':ps' => $priceSource, ':pr' => $price, ':mp' => $markupPct,
-                            ':st' => $strategy, ':ac' => $active,
-                        ]
-                    );
+                $existing = $priceDao->findByMatchSalesTypeCurrency($matchId, $salesTypeId, $currency);
+                if ($existing === null) {
+                    $priceDao->create([
+                        'match_id' => $matchId,
+                        'sales_type_id' => $salesTypeId,
+                        'curr_abrev' => $currency,
+                        'price_source' => $priceSource,
+                        'price' => $price,
+                        'markup_pct' => $markupPct,
+                        'strategy' => $strategy,
+                        'active' => $active,
+                    ]);
                 } else {
-                    $db->query(
-                        "UPDATE {$prefix}ksf_product_import_price_assignments
-                         SET price_source = :ps, price = :pr, markup_pct = :mp, strategy = :st, active = :ac, updated_ts = NOW()
-                         WHERE id = :id",
-                        [
-                            ':ps' => $priceSource, ':pr' => $price, ':mp' => $markupPct,
-                            ':st' => $strategy, ':ac' => $active, ':id' => (int)$existing[0]['id'],
-                        ]
-                    );
+                    $priceDao->update((int)$existing['id'], [
+                        'price_source' => $priceSource,
+                        'price' => $price,
+                        'markup_pct' => $markupPct,
+                        'strategy' => $strategy,
+                        'active' => $active,
+                    ]);
                 }
                 pi_log('info', 'Price assignment saved', [
                     'match_id' => $matchId,
@@ -69,66 +64,47 @@ class PiPricesController
         if (isset($_POST['pi_delete_price'])) {
             check_token();
             $id = (int)($_POST['price_id'] ?? 0);
-            $db->query("DELETE FROM {$prefix}ksf_product_import_price_assignments WHERE id = :id", [':id' => $id]);
+            $priceDao->delete($id);
             display_notification(_('Price assignment deleted.'));
         }
 
-        // Commit prices to FA prices table
+        // Commit prices to FA prices table via NativeResponder wrapper
         if (isset($_POST['pi_commit_prices'])) {
             check_token();
             $commited = 0;
-            $rows = $db->query(
-                "SELECT pa.*, m.stock_id, m.staging_id
-                 FROM {$prefix}ksf_product_import_price_assignments pa
-                 JOIN {$prefix}ksf_product_import_matches m ON m.id = pa.match_id
-                 WHERE pa.active = 1"
-            );
+            $rows = $priceDao->getActiveAssignments();
+            $wrapper = new \ksfraser\FrontAccounting\NativeResponder\Native\FaItemPriceNative();
             foreach ($rows as $r) {
-                // Use FA's add_item_price via db_query directly
-                $db->query(
-                    "INSERT INTO {$prefix}prices (stock_id, sales_type_id, curr_abrev, price)
-                     VALUES (:sid, :stid, :cc, :pr)
-                     ON DUPLICATE KEY UPDATE price = :pr",
-                    [
-                        ':sid' => (string)$r['stock_id'],
-                        ':stid' => (int)$r['sales_type_id'],
-                        ':cc' => (string)$r['curr_abrev'],
-                        ':pr' => (float)$r['price'],
-                    ]
-                );
-                $commited++;
+                $result = $wrapper->dispatch('CREATE_ITEM_PRICE', [
+                    'stock_id' => (string)$r['stock_id'],
+                    'sales_type_id' => (int)$r['sales_type_id'],
+                    'curr_abrev' => (string)$r['curr_abrev'],
+                    'price' => (float)$r['price'],
+                ]);
+                if ($result instanceof \ksfraser\FrontAccounting\NativeResponder\Response\ErrorResult) {
+                    pi_log('error', 'Failed to commit price', [
+                        'stock_id' => $r['stock_id'],
+                        'error' => $result->getMessage() ?? '',
+                    ]);
+                } else {
+                    $commited++;
+                }
             }
             pi_log('info', 'Prices committed to FA', ['committed' => $commited]);
             display_notification(_('Committed ') . $commited . _(' prices to FA price books.'));
         }
 
         // Load matched products that don't yet have price assignments
-        $matches = $db->query(
-            "SELECT m.id AS match_id, m.stock_id, m.match_type,
-                    s.name AS source_name, s.sku, s.retail_price, s.wholesale_price, s.currency,
-                    src.label AS source_label, src.role AS source_role
-             FROM {$prefix}ksf_product_import_matches m
-             JOIN {$prefix}ksf_product_import_staging s ON s.id = m.staging_id
-             JOIN {$prefix}ksf_product_import_sources src ON src.id = s.source_id
-             WHERE s.status = 'matched'
-             ORDER BY m.matched_at DESC
-             LIMIT 200"
-        );
+        $matches = $matchDao->getMatchesWithoutPrices();
 
         // Load existing price assignments
-        $assignments = $db->query(
-            "SELECT pa.*, m.stock_id
-             FROM {$prefix}ksf_product_import_price_assignments pa
-             JOIN {$prefix}ksf_product_import_matches m ON m.id = pa.match_id
-             ORDER BY pa.created_ts DESC
-             LIMIT 200"
-        );
+        $assignments = $priceDao->getAssignmentsForView();
 
         // Sales types (price books)
-        $salesTypes = $db->query("SELECT id, name FROM {$prefix}sales_types WHERE inactive = 0 ORDER BY name");
+        $salesTypes = $referenceDao->getSalesTypes();
 
         // Currencies
-        $currencies = $db->query("SELECT curr_abrev FROM {$prefix}currencies ORDER BY curr_abrev");
+        $currencies = $referenceDao->getCurrencies();
 
         page(_('Price Assignments'), false, false, '', '');
 

@@ -9,8 +9,8 @@ class PiFetchController
     {
         global $path_to_root;
 
-        $prefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
-        $db = new \Ksfraser\ModulesDAO\Db\FrontAccountingDbAdapter($prefix);
+        $sourceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportSourceDao();
+        $stagingDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportStagingDao();
 
         $msg = '';
         $fetchResult = null;
@@ -23,12 +23,11 @@ class PiFetchController
             $perPage = (int)($_POST['per_page'] ?? 50);
             $since = $_POST['since'] ?? null;
 
-            $rows = $db->query("SELECT * FROM {$prefix}ksf_product_import_sources WHERE id = :id LIMIT 1", [':id' => $sourceId]);
-            if (empty($rows)) {
+            $source = $sourceDao->getById($sourceId);
+            if ($source === null) {
                 display_error(_('Source not found.'));
             } else {
-                $source = $rows[0];
-                $result = $this->fetchSource($source, $page, $perPage, $since, $db);
+                $result = $this->fetchSource($source, $page, $perPage, $since, $sourceDao, $stagingDao);
                 $fetchResult = $result;
 
                 if ($result['success']) {
@@ -50,15 +49,10 @@ class PiFetchController
         }
 
         // Load sources for the dropdown
-        $sources = $db->query("SELECT * FROM {$prefix}ksf_product_import_sources WHERE active = 1 ORDER BY label");
+        $sources = $sourceDao->getAll();
 
         // Recent fetch activity
-        $recent = $db->query(
-            "SELECT s.label, s.last_fetch, s.fetch_count, s.last_error
-             FROM {$prefix}ksf_product_import_sources s
-             ORDER BY s.last_fetch DESC
-             LIMIT 10"
-        );
+        $recent = array_slice($sources, 0, 10);
 
         page(_('Fetch Products'), false, false, '', '');
 
@@ -136,13 +130,7 @@ class PiFetchController
         start_table(TABLESTYLE);
         table_section_title(_('Staged Products Summary'));
 
-        $summary = $db->query(
-            "SELECT src.label AS source, src.role, s.status, COUNT(*) AS cnt
-             FROM {$prefix}ksf_product_import_staging s
-             JOIN {$prefix}ksf_product_import_sources src ON src.id = s.source_id
-             GROUP BY src.id, s.status
-             ORDER BY src.label, s.status"
-        );
+        $summary = $stagingDao->getSummaryByStatus();
 
         if (empty($summary)) {
             echo "<tr><td colspan='4'>" . _('No staged products yet. Run a fetch above.') . "</td></tr>";
@@ -168,14 +156,15 @@ class PiFetchController
     /**
      * Fetch products from one source and stage them.
      *
-     * @param array $source Source row from DB
+     * @param array $source Source row from DAO
      * @param int $page Page number
      * @param int $perPage Items per page
      * @param string|null $since ISO-8601 timestamp
-     * @param \Ksfraser\ModulesDAO\Db\DbAdapterInterface $db
+     * @param \Ksfraser\FA_ProductImport\Repository\ProductImportSourceDao $sourceDao
+     * @param \Ksfraser\FA_ProductImport\Repository\ProductImportStagingDao $stagingDao
      * @return array ['success'=>bool, 'products'=>array, 'inserted'=>int, 'updated'=>int, 'skipped'=>int, 'error'=>string|null, 'source_label'=>string]
      */
-    private function fetchSource(array $source, int $page, int $perPage, ?string $since, $db): array
+    private function fetchSource(array $source, int $page, int $perPage, ?string $since, $sourceDao, $stagingDao): array
     {
         $result = [
             'success' => false,
@@ -220,17 +209,11 @@ class PiFetchController
         if (!$fetchResult->success) {
             $result['error'] = $fetchResult->error ?? 'Unknown fetch error';
             // Record error
-            $db->query(
-                "UPDATE {$prefix}ksf_product_import_sources
-                 SET last_error = :err, updated_ts = NOW()
-                 WHERE id = :id",
-                [':err' => $result['error'], ':id' => (int)$source['id']]
-            );
+            $sourceDao->updateLastError((int)$source['id'], $result['error']);
             return $result;
         }
 
         // Stage each product
-        $prefix = $db->getTablePrefix();
         $inserted = 0;
         $updated = 0;
         $skipped = 0;
@@ -239,14 +222,10 @@ class PiFetchController
         foreach ($fetchResult->products as $product) {
             try {
                 // Check if already staged (by source + external id)
-                $existing = $db->query(
-                    "SELECT id, status FROM {$prefix}ksf_product_import_staging
-                     WHERE source_id = :sid AND source_product_id = :spid AND source_variant_id IS NULL
-                     LIMIT 1",
-                    [
-                        ':sid' => (int)$source['id'],
-                        ':spid' => $product->source_product_id,
-                    ]
+                $existing = $stagingDao->getBySourceAndExternalId(
+                    (int)$source['id'],
+                    $product->source_product_id,
+                    null
                 );
 
                 $rawJson = json_encode($product->raw, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -258,15 +237,10 @@ class PiFetchController
                     $firstVariant = reset($product->variants);
                     $variantId = $firstVariant['source_variant_id'] ?? null;
                     if ($variantId !== null) {
-                        $existing = $db->query(
-                            "SELECT id, status FROM {$prefix}ksf_product_import_staging
-                             WHERE source_id = :sid AND source_product_id = :spid AND source_variant_id = :vid
-                             LIMIT 1",
-                            [
-                                ':sid' => (int)$source['id'],
-                                ':spid' => $product->source_product_id,
-                                ':vid' => $variantId,
-                            ]
+                        $existing = $stagingDao->getBySourceAndExternalId(
+                            (int)$source['id'],
+                            $product->source_product_id,
+                            $variantId
                         );
                     }
                 }
@@ -289,26 +263,12 @@ class PiFetchController
                 if (!empty($existing)) {
                     // Update existing
                     $existingId = (int)$existing[0]['id'];
-                    $db->query(
-                        "UPDATE {$prefix}ksf_product_import_staging
-                         SET name = :nm, sku = :sk, description = :ds, retail_price = :rp,
-                             wholesale_price = :wp, currency = :cc, category = :cat,
-                             raw_json = :rj, source_updated_at = :su, updated_ts = NOW()
-                         WHERE id = :eid",
-                        array_merge($data, [':eid' => $existingId])
-                    );
+                    $stagingDao->update($existingId, $data);
                     $updated++;
                 } else {
                     // Insert new
                     $data['status'] = 'staged';
-                    $db->query(
-                        "INSERT INTO {$prefix}ksf_product_import_staging
-                         (source_id, source_product_id, source_variant_id, name, sku, description,
-                          retail_price, wholesale_price, currency, category, raw_json,
-                          source_updated_at, status, created_ts, updated_ts)
-                         VALUES (:sid, :spid, :vid, :nm, :sk, :ds, :rp, :wp, :cc, :cat, :rj, :su, 'staged', NOW(), NOW())",
-                        $data
-                    );
+                    $stagingDao->create($data);
                     $inserted++;
                 }
             } catch (\Throwable $e) {
@@ -318,12 +278,7 @@ class PiFetchController
         }
 
         // Update source metadata
-        $db->query(
-            "UPDATE {$prefix}ksf_product_import_sources
-             SET last_fetch = NOW(), last_error = NULL, fetch_count = fetch_count + 1, updated_ts = NOW()
-             WHERE id = :id",
-            [':id' => (int)$source['id']]
-        );
+        $sourceDao->markFetched((int)$source['id']);
 
         pi_log('info', 'Fetch staged products', [
             'source_id' => (int)$source['id'],

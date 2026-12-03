@@ -51,11 +51,13 @@ class PiSettingsController
             }
         }
 
-        // Sales types
-        $prefix = defined('TB_PREF') ? (string)TB_PREF : '0_';
-        $db = new \Ksfraser\ModulesDAO\Db\FrontAccountingDbAdapter($prefix);
-        $salesTypes = $db->query("SELECT id, name FROM {$prefix}sales_types WHERE inactive = 0 ORDER BY name");
-        $currencies = $db->query("SELECT curr_abrev FROM {$prefix}currencies ORDER BY curr_abrev");
+        $referenceDao = new \Ksfraser\FA_ProductImport\Repository\ProductImportReferenceDao();
+
+        // Sales types (price books)
+        $salesTypes = $referenceDao->getSalesTypes();
+
+        // Currencies
+        $currencies = $referenceDao->getCurrencies();
 
         page(_('Product Import Settings'), false, false, '', '');
 
