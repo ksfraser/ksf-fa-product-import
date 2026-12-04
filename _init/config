@@ -1,0 +1,12 @@
+Package: ksf_FA_product_import
+Name: ksf_FA_product_import
+Description: KSF FrontAccounting Module
+Author: Kevin Fraser <kevin@ksfraser.com>
+Maintenance: Kevin Fraser <kevin@ksfraser.com>
+Homepage: http://ksfraser.com
+Type: extension
+InstallPath: modules/ksf_FA_product_import
+Filename: ksf_FA_product_import
+Version: 2.4.0
+FA-Version: 2.4
+PHP-Version: 7.3
