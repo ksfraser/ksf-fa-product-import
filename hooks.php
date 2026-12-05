@@ -15,7 +15,7 @@ if (file_exists($autoload_path)) {
 }
 
 require_once __DIR__ . '/ComposerDependencies.php';
-\Ksfraser\FrontAccounting\ProductImport\Utils\ComposerDependencies::ensure(__DIR__);
+\ksfraser\FrontAccounting\Common\Utils\ComposerDependencies::ensure(__DIR__);
 
 require_once __DIR__ . '/includes/db.inc';
 
