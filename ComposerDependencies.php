@@ -41,11 +41,12 @@ if (!defined($ksfModuleComposerDepsSentinel) && !$ksfModuleComposerDepsWasDeclar
             exec('composer install --no-dev --no-interaction --prefer-dist 2>&1', $output, $returnCode);
             if ($returnCode !== 0) {
                 if (function_exists('hook_invoke_all')) {
-                    hook_invoke_all('ksf_log', [
+                    $payload = [
                         'module' => 'ksf_FA_product_import',
                         'level' => 'error',
                         'message' => 'KSF Module ksf_FA_product_import: composer install failed: ' . implode("\n", $output),
-                    ]);
+                    ];
+                    hook_invoke_all('ksf_log', $payload);
                 }
             }
 
