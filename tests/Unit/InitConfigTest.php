@@ -59,8 +59,8 @@ class InitConfigTest extends TestCase
         $key = false;
         $value = '';
         $line = '';
-        do {
-            $line = is_string($line) ? rtrim($line) : '';
+        while (($line = fgets($list)) !== false) {
+            $line = rtrim($line);
             if ($line && ctype_space($line[0])) {
                 if ($value !== '' && !is_array($value)) {
                     $value = [$value];
@@ -72,7 +72,6 @@ class InitConfigTest extends TestCase
                 $pkg[$key] = $value;
             }
             if (!strlen($line)) {
-                $pkg = [];
                 $key = null;
                 $value = '';
                 continue;
